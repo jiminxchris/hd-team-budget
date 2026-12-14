@@ -3,7 +3,7 @@
 마지막 갱신: 2026-12-14
 
 ## 현재 단계
-**8. Apps Script 배포 — 완료.** 다음: 9단계(GitHub Pages 공개) — 저장소 정보(새로 만들지/이름) 사용자 답 필요
+**9단계 모두 완료.** 공개 주소: https://jiminxchris.github.io/hd-team-budget/
 
 ## 단계 체크리스트
 | # | 단계 | 상태 | 비고 |
@@ -17,7 +17,7 @@
 | 6 | 삭제 | 완료 | clasp 로 배포(버전 4), 실제 웹앱으로 거부 5종·정상 삭제·화면 삭제 확인 |
 | 7 | 변경이력 확인 | 완료 | 버전 5 배포, 실제 이력 6건 검증, 동시 등록·삭제 6건씩 ID 중복 없음 |
 | 8 | Apps Script 배포 | 완료 | 최종 점검, action 검사 보강 후 버전 6 배포, 로그인 없는 요청으로 15항목 통과 |
-| 9 | GitHub Pages 공개 | 대기 | |
+| 9 | GitHub Pages 공개 | 완료 | 공개 저장소·Pages, 공개 페이지에서 등록→수정→삭제→이력 확인 |
 
 상태 값: 대기 / 진행중 / 사용자 확인 대기 / 완료
 
@@ -27,7 +27,8 @@
   - 배포 설정: 실행 = 나(USER_DEPLOYING), 액세스 = 모든 사용자(ANYONE_ANONYMOUS)
   - 그 밖에 `@HEAD` 배포가 하나 있음 — 편집기의 "테스트 배포"용 자동 항목, 손대지 않음 같은 배포를 `clasp redeploy` 로 갱신해 주소 유지
 - clasp: 설정 완료(로그인·Apps Script API·스크립트 ID). `apps-script/.clasp.json` 은 `.gitignore`
-- GitHub Pages 주소: —
+- GitHub 저장소: `hd-team-budget` (공개, 2026-12-14 Claude 가 `gh repo create` 로 생성). 브랜치 `main`
+- GitHub Pages 주소: https://jiminxchris.github.io/hd-team-budget/ (`main` 브랜치 `/docs` 폴더)
 
 ## 결정 사항
 - 2026-12-14: 사용자가 "단계별로 개발 시작"을 지시. plan.md 0장 질문은 기본안으로 진행:
@@ -56,6 +57,7 @@
 - 변경이력 화면: 최근 50건, 저장·삭제 후 자동 갱신, `새로고침` 버튼. API 는 `id` 필터와 `total` 도 제공.
 - 편집기용 테스트 함수(`testGetMeta`·`testListExpenses`·`testValidation`·`testGetHistory`·`testDoPost`)는 남겨 둔다: 모두 시트에 쓰지 않고, 웹앱으로는 `doGet`·`doPost` 와 ROUTES 에 적은 action 만 부를 수 있다.
 - `resetSheets()` 는 편집기에서만 실행 가능(웹앱 action 아님, 실제 호출로 거부 확인).
+- 저장·삭제 처리 중(목록 갱신 포함)에 `수정`·`삭제`를 누르면 막되, 안내 문구를 띄운다(낡은 수정일시로 요청해 충돌 나는 것 방지).
 - 사용자 지시(2026-12-14): 배포와 실제 웹앱 시험 모두 Claude 가 한다. clasp 설정을 사용자가 선택(로그인·API 켜기·스크립트 ID 제공).
 
 ## 작업 기록
@@ -104,5 +106,11 @@
   - 버전 6 점검 15항목(상태 확인, 조회 4종, 오류 응답 9종, 오류 뒤 데이터 그대로) 두 번 연속 모두 통과. 응답 시간 약 1.5~2.3초, CORS `*`, JSON.
   - 참고: 재배포 직후 첫 점검에서 `toString` 1건이 이전 버전 응답으로 실패 → 직접 재확인 시 정상. CLAUDE.md 배포 절차에 주의 사항 추가.
 
+- 2026-12-14: 9단계 — 사용자 지시: 공개 저장소 `hd-team-budget`, Claude 가 생성·공개. `README.md`(기능·구조·직접 만들기·API·보안 한계) 작성, `git init -b main`, 올라갈 내용에 비밀값·개인정보 없음 확인(`.clasp.json` 은 무시됨), 첫 커밋, `gh repo create --public --push`, Pages API 로 `main` `/docs` 공개 설정.
+  - 공개 페이지 시험(Chrome DevTools Protocol 로 실제 `github.io` 출처에서 조작): 등록 EXP-0039·수정 성공, **삭제 클릭이 무시되는 결함 발견** — 수정 저장 뒤 목록 갱신 중에는 `state.saving` 이라 안내 없이 return. 안내 문구를 띄우도록 고쳐 커밋·푸시(`18640f2`), 남은 EXP-0039 는 API 로 삭제 상태로 정리.
+  - Pages 재빌드 후 재시험 모두 통과: 목록 30건 → 등록 EXP-0040(55,000) → 수정(65,000) → 갱신 중 삭제 클릭 시 안내 표시 → 삭제 → 목록 30건 복귀, 이력 삭제←수정←등록, 콘솔 오류 없음.
+  - 시트에는 시험 데이터 EXP-0031~0040 이 모두 `삭제` 상태로 남아 있음. 화면 수치(30건, 합계 46.5%)는 초기 가상 데이터와 같음.
+  - 3단계부터 켜 두었던 로컬 확인용 서버(127.0.0.1:8790)는 종료.
+
 ## 남은 질문 / 막힌 점
-- 9단계: GitHub 저장소를 새로 만들지/기존 것을 쓸지, 저장소 이름, git 초기화·커밋·푸시를 Claude 가 할지
+- 없음
