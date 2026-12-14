@@ -18,9 +18,9 @@
 ## 구조
 
 ```
-apps-script/Code.gs   Apps Script (사용자가 편집기에 붙여 넣음. 로컬 파일이 원본)
+apps-script/Code.gs   Apps Script: API·로그인·권한·시트 메뉴 (clasp 로 올림. 로컬 파일이 원본)
 docs/index.html       화면
-docs/app.js           화면 로직
+docs/app.js           화면 로직 (로그인·지출 관리·SVG 시각화)
 docs/config.js        WEB_APP_URL 한 줄
 prd.md plan.md status.md CLAUDE.md
 ```
