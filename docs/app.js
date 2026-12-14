@@ -340,12 +340,18 @@
     if (keepMessage !== true) clearFormMessage();
   }
 
+  /** 저장·삭제 처리 중(목록 갱신 포함)에 다른 버튼을 누르면 무시하지 말고 알린다 */
+  function showBusyNotice() {
+    showMessage('이전 작업을 처리하는 중입니다. 목록이 새로 고쳐진 뒤 다시 눌러 주세요.', 'info');
+  }
+
   // ───────────── 수정 모드 ─────────────
 
   /** 목록의 '수정' 버튼 → 해당 지출을 폼에 불러온다 */
   function startEdit(id) {
     const x = state.expenses[id];
-    if (!x || state.saving) return;
+    if (!x) return;
+    if (state.saving) { showBusyNotice(); return; }
     state.editing = { id: id, updatedAt: x['수정일시'], original: x };
 
     el.xDate.value = x['일자'];
@@ -535,7 +541,8 @@
   /** 확인 창을 띄운 뒤 삭제(상태만 '삭제'로). 결과는 목록 위 메시지로 알린다. */
   async function deleteExpense(id, btn) {
     const x = state.expenses[id];
-    if (!x || state.saving) return;
+    if (!x) return;
+    if (state.saving) { showBusyNotice(); return; }
     const ok = window.confirm(
       '이 지출을 삭제할까요?\n\n' +
       id + ' · ' + x['일자'] + ' · ' + x['부서'] + ' ' + x['항목'] + ' · ' + won(x['금액']) + '원\n' +
