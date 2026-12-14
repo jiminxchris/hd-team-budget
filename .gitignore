@@ -1,0 +1,3 @@
+# clasp 로컬 설정 (스크립트 ID) — 저장소에 올리지 않는다
+apps-script/.clasp.json
+.clasprc.json
