@@ -1,3 +1,6 @@
 # clasp 로컬 설정 (스크립트 ID) — 저장소에 올리지 않는다
 apps-script/.clasp.json
 .clasprc.json
+
+# 처음 계정 비밀번호 (로컬 전용, 절대 커밋 금지)
+accounts.local.json
