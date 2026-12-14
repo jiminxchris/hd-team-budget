@@ -19,22 +19,26 @@
 ## 구조
 
 ```
-apps-script/Code.gs   Apps Script: API·로그인·권한·시트 메뉴 (clasp 로 올림. 로컬 파일이 원본)
-docs/index.html       화면
-docs/app.js           화면 로직 (로그인·지출 관리·SVG 시각화)
-docs/config.js        WEB_APP_URL 한 줄
-prd.md plan.md status.md CLAUDE.md
+apps-script/Code.gs          Apps Script: API·로그인·권한·시트 메뉴 (clasp 로 올림. 로컬 파일이 원본)
+apps-script/appsscript.json  웹앱 설정 (함부로 바꾸지 않음)
+apps-script/.clasp.json      스크립트 ID (.gitignore 대상)
+docs/index.html              화면
+docs/app.js                  화면 로직 (로그인·지출 관리·SVG 시각화)
+docs/config.js               WEB_APP_URL 한 줄
+accounts.local.json          처음 계정 비밀번호 (.gitignore 대상, 규칙 6 예외)
+README.md prd.md plan.md status.md CLAUDE.md .gitignore
 ```
 
 ## 기술 규칙
 
-- **통신:** 화면 → Apps Script 는 항상 `POST` + `Content-Type: text/plain;charset=utf-8`, 본문은 `JSON.stringify({action, ...})`. `application/json`·커스텀 헤더 금지(preflight 로 CORS 실패).
-- **응답 형식:** `{ok:true, data, warnings?}` / `{ok:false, error}`. `ContentService.createTextOutput(JSON.stringify(...)).setMimeType(ContentService.MimeType.JSON)`.
+- **통신:** 화면 → Apps Script 는 항상 `POST` + `Content-Type: text/plain;charset=utf-8`, 본문은 `JSON.stringify({action, token, ...})`. 로그인 토큰은 `sessionStorage` 에 두고 **본문의 `token`** 으로 보낸다(`login` 만 토큰 없음). `application/json`·커스텀 헤더(Authorization 포함) 금지(preflight 로 CORS 실패).
+- **응답 형식:** `{ok:true, data, warnings?}` / `{ok:false, error, code?}`. 로그인이 필요하면(토큰 없음·만료·비밀번호 변경으로 무효) `code:'AUTH'` 를 보내고, 화면은 이 값을 보고 로그인 화면으로 돌아간다. `ContentService.createTextOutput(JSON.stringify(...)).setMimeType(ContentService.MimeType.JSON)`.
 - **서버가 최종 검증.** 화면 검증은 안내용일 뿐 서버에서 같은 검사를 반드시 다시 한다.
-- **쓰기는 모두 `LockService.getScriptLock()` 안에서.** 대상 행 재조회 → 검증 → 쓰기 → 변경이력 추가 → `finally` 에서 잠금 해제.
+- **권한은 서버에서만.** 새 action 은 `Code.gs` 의 `PUBLIC_ROUTES`(토큰 불필요, 지금은 `login` 뿐)나 `ROUTES`(토큰 필요, 처리 함수는 `(req, user)`)에 직접 넣는다. 일반 사용자 제한은 `checkTeam_`(본인 팀 부서만)·`checkOwner_`(본인 건만 수정·삭제)로 서버에서 검사하고, 작성자는 서버가 로그인 아이디로 채운다. 화면에서 버튼을 숨기는 것은 편의일 뿐이다.
+- **시트 쓰기는 `LockService.getScriptLock()` 안에서**(`withLock_`). 지출은 대상 행 재조회 → 검증 → 쓰기 → 변경이력 추가 → `finally` 에서 잠금 해제. `사용자` 시트 쓰기(계정 추가·비밀번호·상태)도 잠금 안에서 하지만 변경이력은 남기지 않는다. 예외: `로그인기록` 은 잠금 없이 `appendRow` 한 줄(실패해도 로그인은 막지 않음). 세션·로그인 실패 횟수는 시트가 아니라 `CacheService` 에 둔다.
 - **삭제는 상태만 `삭제`로.** 행을 지우는 코드(`deleteRow` 등)를 쓰지 않는다.
 - **날짜는 텍스트**(`yyyy-MM-dd`, 일시는 `yyyy-MM-dd HH:mm:ss`, 시간대 `Asia/Seoul`)로 저장해 시간대 변환 문제를 피한다.
-- 시트·열 이름은 `Code.gs` 상단 상수로 한 곳에서 관리한다.
+- 시트(예산·지출·변경이력·사용자·로그인기록)·열 이름과 보안 값(`PASSWORD_ITERATIONS`=2000, `SESSION_TTL_SEC`=6시간, `LOGIN_FAIL` 5번/10분)은 `Code.gs` 상단 상수로 한 곳에서 관리한다. 해시는 `v1$<반복횟수>$…` 형식이라 반복 횟수를 바꿔도 기존 계정은 그대로 검증된다(속도는 편집기 `testHashSpeed()` 로 측정).
 - 화면은 순수 HTML/CSS/JS. 외부 라이브러리·빌드 도구 없이. 사용자 입력은 `textContent` 로 넣어 HTML 주입을 막는다.
 - Apps Script 는 로컬에서 실행할 수 없다. 배포는 clasp 로 Claude 가 한다(2026-12-14 사용자 지시, 아래 "배포").
 
@@ -52,6 +56,7 @@ prd.md plan.md status.md CLAUDE.md
 
 ## 보안 한계 (항상 기억)
 
-- 웹앱 주소를 아는 사람은 누구나 읽고 쓸 수 있다 → 가상 데이터만.
-- 페이지에 넣는 비밀번호는 브라우저에서 보이므로 보안이 아니다.
+- 웹앱 주소는 공개다. v2 부터 `login` 외의 요청은 토큰이 있어야 하지만, 누구나 `login` 에 비밀번호를 대입해 볼 수 있다(5번 실패 → 10분 잠금으로 늦출 뿐) → 가상 데이터만, 다른 곳에서 쓰는 비밀번호 금지.
+- 시트 편집 권한이 있는 사람은 `사용자` 시트의 해시·솔트까지 모두 본다 → 시트 공유는 관리자에게만.
+- 정적 페이지의 JS·HTML 은 누구나 볼 수 있다 → 비밀번호 확인·권한 검사는 서버에서만 하고, 화면에 비밀번호·해시·권한 판단을 두지 않는다.
 - 자세한 내용은 `prd.md` 7장.
