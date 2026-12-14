@@ -14,13 +14,25 @@ const SHEET = {
   BUDGET: '예산',
   EXPENSE: '지출',
   HISTORY: '변경이력',
+  USERS: '사용자',
+  LOGINS: '로그인기록',
 };
 
 const HEADERS = {
   BUDGET: ['부서', '항목', '연간예산'],
   EXPENSE: ['ID', '일자', '부서', '항목', '금액', '내용', '작성자', '상태', '수정일시'],
-  HISTORY: ['일시', '작업', '대상ID', '이전값', '새값'],
+  HISTORY: ['일시', '작업', '대상ID', '이전값', '새값', '작업자'],
+  USERS: ['아이디', '이름', '팀', '역할', '상태', '비밀번호해시', '솔트', '비밀번호변경일시', '생성일시'],
+  LOGINS: ['일시', '아이디', '결과'],
 };
+
+const ROLE = { ADMIN: '관리자', USER: '일반' };
+const USER_STATUS = { ACTIVE: '사용', DISABLED: '중지' };
+
+// 비밀번호 해시: 솔트 + SHA-256 반복. 저장 형식 "v1$<반복횟수>$<base64>" (횟수를 바꿔도 기존 해시 검증 가능)
+const PASSWORD_ITERATIONS = 2000; // Apps Script 측정: 1000회≈0.65s, 3000회≈2.0s
+const PASSWORD_RULE = { MIN: 8, MAX: 64 };
+const USER_ID_PATTERN = /^[a-z0-9._-]{3,20}$/;
 
 const STATUS = { ACTIVE: '정상', DELETED: '삭제' };
 const ACTION = { CREATE: '등록', UPDATE: '수정', DELETE: '삭제' };
@@ -28,7 +40,10 @@ const ID_PREFIX = 'EXP-';
 
 const LOCK_WAIT_MS = 10000;   // 잠금 대기 최대 시간
 const MAX_LEN = { '내용': 200, '작성자': 30 };
-const EDITABLE_FIELDS = ['일자', '부서', '항목', '금액', '내용', '작성자']; // 화면에서 바꿀 수 있는 값
+const EDITABLE_FIELDS = ['일자', '부서', '항목', '금액', '내용']; // 화면에서 바꿀 수 있는 값 (작성자는 서버가 채움)
+
+const SESSION_TTL_SEC = 6 * 60 * 60;          // 로그인 유지 6시간 (CacheService 최대값)
+const LOGIN_FAIL = { MAX: 5, LOCK_SEC: 600 }; // 5번 연속 실패 → 10분 잠금
 
 // 지출 한 행을 쓸 때의 셀 서식. 금액만 숫자, 나머지는 텍스트('@').
 // 텍스트 서식이면 '=…' 로 시작하는 입력도 수식이 아니라 글자로 저장된다(수식 주입 방지).
@@ -53,9 +68,28 @@ function setupSheets() {
   buildSheets_(ss);
 }
 
-/** 주의: 예산·지출·변경이력 시트 내용을 모두 지우고 가상 데이터로 다시 만든다. */
+/**
+ * 주의: 예산·지출·변경이력·사용자·로그인기록 시트를 모두 지우고 가상 데이터로 다시 만든다.
+ * 비밀번호가 설정된 계정이 하나라도 있으면 멈춘다(계정 보호).
+ * 그때는 시트의 '팀예산 → 전체 초기화' 메뉴(확인 창 있음)를 쓴다.
+ */
 function resetSheets() {
-  buildSheets_(SpreadsheetApp.getActiveSpreadsheet());
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (countUsersWithPassword_(ss) > 0) {
+    throw new Error(
+      '비밀번호가 설정된 계정이 있어 멈췄습니다. 계정까지 모두 지우려면 ' +
+      '스프레드시트의 "팀예산 → 전체 초기화" 메뉴를 쓰세요.'
+    );
+  }
+  buildSheets_(ss);
+}
+
+function countUsersWithPassword_(ss) {
+  const sh = ss.getSheetByName(SHEET.USERS);
+  if (!sh || sh.getLastRow() < 2) return 0;
+  const col = HEADERS.USERS.indexOf('비밀번호해시') + 1;
+  return sh.getRange(2, col, sh.getLastRow() - 1, 1).getValues()
+    .filter(function (r) { return text_(r[0]); }).length;
 }
 
 function buildSheets_(ss) {
@@ -80,9 +114,21 @@ function buildSheets_(ss) {
   const history = prepareSheet_(ss, SHEET.HISTORY, HEADERS.HISTORY);
   history.getRange('A:A').setNumberFormat('@');
 
+  // 사용자 — 가상 계정 5개. 비밀번호는 비워 둔다(로그인 불가, 관리자가 메뉴로 설정).
+  const users = prepareSheet_(ss, SHEET.USERS, HEADERS.USERS);
+  const userRows = sampleUsers_();
+  users.getRange(2, 1, userRows.length, HEADERS.USERS.length)
+    .setNumberFormat('@')
+    .setValues(userRows);
+
+  // 로그인기록 — 머리글만
+  const logins = prepareSheet_(ss, SHEET.LOGINS, HEADERS.LOGINS);
+  logins.getRange('A:C').setNumberFormat('@');
+
   removeEmptyDefaultSheet_(ss);
 
-  Logger.log('완료: 예산 %s행, 지출 %s건, 변경이력 0건', budgetRows.length, n);
+  Logger.log('완료: 예산 %s행, 지출 %s건, 사용자 %s명(비밀번호 미설정), 변경이력·로그인기록 0건',
+    budgetRows.length, n, userRows.length);
 }
 
 /** 시트를 만들거나 비우고, 머리글을 넣는다. */
@@ -144,7 +190,7 @@ function sampleExpenses_() {
     ['2026-02-03', '영업팀', '회의비', 320000, '거래처 미팅 식대', '작성자C'],
     ['2026-02-12', '개발팀', '소모품비', 350000, '키보드·마우스 교체', '작성자D'],
     ['2026-02-20', '기획팀', '소모품비', 120000, '문구류 구매', '작성자A'],
-    ['2026-03-05', '기획팀', '교육비', 700000, '데이터 분석 교육', '작성자E'],
+    ['2026-03-05', '기획팀', '교육비', 700000, '데이터 분석 교육', '작성자A'],
     ['2026-03-11', '영업팀', '출장비', 520000, '대구 영업 출장', '작성자C'],
     ['2026-03-18', '개발팀', '회의비', 90000, '스프린트 회고 다과', '작성자B'],
     ['2026-03-27', '개발팀', '출장비', 380000, '기술 컨퍼런스 교통비', '작성자D'],
@@ -157,7 +203,7 @@ function sampleExpenses_() {
     ['2026-06-04', '기획팀', '회의비', 150000, '상반기 점검 회의', '작성자A'],
     ['2026-06-17', '영업팀', '소모품비', 210000, '판촉물 포장재', '작성자E'],
     ['2026-06-25', '개발팀', '소모품비', 310000, 'USB 허브·케이블', '작성자D'],
-    ['2026-07-09', '기획팀', '교육비', 450000, '기획서 작성 교육', '작성자E'],
+    ['2026-07-09', '기획팀', '교육비', 450000, '기획서 작성 교육', '작성자A'],
     ['2026-07-21', '영업팀', '출장비', 580000, '대전 고객사 방문', '작성자C'],
     ['2026-08-06', '개발팀', '출장비', 450000, '협력사 기술 미팅', '작성자B'],
     ['2026-08-19', '영업팀', '회의비', 360000, '신규 고객 설명회', '작성자E'],
@@ -177,10 +223,29 @@ function sampleExpenses_() {
       r[2],             // 항목
       r[3],             // 금액
       r[4],             // 내용
-      r[5],             // 작성자
+      SAMPLE_WRITER_IDS[r[5]], // 작성자 → 가상 계정 아이디
       STATUS.ACTIVE,    // 상태
       r[0] + ' 09:00:00', // 수정일시
     ];
+  });
+}
+
+/** 가상 데이터의 작성자 이름 → 가상 계정 아이디 */
+const SAMPLE_WRITER_IDS = {
+  '작성자A': 'user.a', '작성자B': 'user.b', '작성자C': 'user.c', '작성자D': 'user.d', '작성자E': 'user.e',
+};
+
+/** 가상 일반 계정 5개 (팀 = 각자 지출을 등록한 부서). 비밀번호·솔트는 비움. */
+function sampleUsers_() {
+  const now = nowText_();
+  return [
+    ['user.a', '작성자A', '기획팀'],
+    ['user.b', '작성자B', '개발팀'],
+    ['user.c', '작성자C', '영업팀'],
+    ['user.d', '작성자D', '개발팀'],
+    ['user.e', '작성자E', '영업팀'],
+  ].map(function (u) {
+    return [u[0], u[1], u[2], ROLE.USER, USER_STATUS.ACTIVE, '', '', '', now];
   });
 }
 
@@ -206,8 +271,16 @@ function doPost(e) {
   return json_(handle_(req));
 }
 
-/** action 이름 → 처리 함수. 단계가 진행되면 여기에 추가한다. */
+/** 토큰 없이 부를 수 있는 action */
+const PUBLIC_ROUTES = {
+  login: login_,
+};
+
+/** 로그인 토큰이 있어야 하는 action. 처리 함수는 (req, user) 를 받는다. */
 const ROUTES = {
+  logout: logout_,
+  me: me_,
+  changePassword: changePassword_,
   getMeta: getMeta_,
   listExpenses: listExpenses_,
   createExpense: createExpense_,
@@ -220,30 +293,42 @@ const ROUTES = {
 function handle_(req) {
   try {
     if (!req || typeof req !== 'object') throw userError_('요청 형식이 잘못되었습니다.');
-    // ROUTES 에 직접 적은 이름만 허용 ('constructor'·'toString' 같은 기본 속성 차단)
+    // 목록에 직접 적은 이름만 허용 ('constructor'·'toString' 같은 기본 속성 차단)
     const action = typeof req.action === 'string' ? req.action : '';
-    const fn = Object.prototype.hasOwnProperty.call(ROUTES, action) ? ROUTES[action] : null;
-    if (!fn) throw userError_('알 수 없는 action: ' + (action || '(없음)'));
-    const result = fn(req) || {};
+    const own = function (o) { return Object.prototype.hasOwnProperty.call(o, action) ? o[action] : null; };
+    let result;
+    if (own(PUBLIC_ROUTES)) {
+      result = own(PUBLIC_ROUTES)(req) || {};
+    } else {
+      const fn = own(ROUTES);
+      if (!fn) throw userError_('알 수 없는 action: ' + (action || '(없음)'));
+      const user = getSessionUser_(req.token); // 권한 검사는 서버에서만
+      if (!user) throw authError_('로그인이 필요합니다. 다시 로그인하세요.');
+      result = fn(req, user) || {};
+    }
     const res = { ok: true, data: result.data };
     if (result.warnings && result.warnings.length) res.warnings = result.warnings;
     return res;
   } catch (err) {
     if (!err.isUserError) console.error(err && err.stack ? err.stack : err);
-    return { ok: false, error: err.isUserError ? err.message : '서버 오류: ' + err.message };
+    const res = { ok: false, error: err.isUserError ? err.message : '서버 오류: ' + err.message };
+    if (err.code) res.code = err.code;
+    return res;
   }
 }
 
 // ───────────────────── 2단계: 조회 API ─────────────────────
 
-/** 예산 목록과 부서·항목 목록 (드롭다운·검증용) */
-function getMeta_() {
+/** 예산 목록, 부서·항목 목록, 사용자 목록(해시 제외), 내 정보 */
+function getMeta_(req, user) {
   const budgets = readBudgets_();
   return {
     data: {
       budgets: budgets,
       depts: unique_(budgets.map(function (b) { return b['부서']; })),
       items: unique_(budgets.map(function (b) { return b['항목']; })),
+      users: readUserRows_().map(function (r) { return publicUser_(r.u); }),
+      me: user || null,
     },
   };
 }
@@ -300,11 +385,12 @@ function listExpenses_(req) {
 
 /**
  * 지출 등록.
- * 입력: { expense: {일자, 부서, 항목, 금액, 내용, 작성자} }
- * ID·상태·수정일시는 서버가 채운다. 예산을 넘으면 저장은 하고 warnings 로 알린다.
+ * 입력: { expense: {일자, 부서, 항목, 금액, 내용} }
+ * ID·작성자(로그인 아이디)·상태·수정일시는 서버가 채운다. 일반 사용자는 본인 팀 부서만. 예산을 넘으면 저장은 하고 warnings 로 알린다.
  */
-function createExpense_(req) {
+function createExpense_(req, user) {
   const input = validateExpense_(req.expense, readBudgets_()); // 잠금 전에 입력부터 검사
+  checkTeam_(user, input['부서']);
 
   return withLock_(function () {
     const sh = getSheet_(SHEET.EXPENSE);
@@ -317,13 +403,13 @@ function createExpense_(req) {
       '항목': input['항목'],
       '금액': input['금액'],
       '내용': input['내용'],
-      '작성자': input['작성자'],
+      '작성자': user['아이디'], // 로그인 아이디 (화면 입력 아님)
       '상태': STATUS.ACTIVE,
       '수정일시': now,
     };
 
     writeExpenseRow_(sh, sh.getLastRow() + 1, expense);
-    appendHistory_(now, ACTION.CREATE, expense['ID'], null, expense);
+    appendHistory_(now, ACTION.CREATE, expense['ID'], null, expense, user['아이디']);
     SpreadsheetApp.flush();
 
     return {
@@ -337,15 +423,16 @@ function createExpense_(req) {
 
 /**
  * 지출 수정.
- * 입력: { id, expense: {일자, 부서, 항목, 금액, 내용, 작성자}, baseUpdatedAt? }
+ * 입력: { id, expense: {일자, 부서, 항목, 금액, 내용}, baseUpdatedAt? } — 작성자는 바뀌지 않는다
  * - baseUpdatedAt: 화면이 불러왔을 때의 수정일시. 그 사이 다른 사람이 바꿨으면 거부(덮어쓰기 방지).
  * - '삭제' 상태는 수정 불가. 바뀐 값이 없으면 거부.
  * ID·상태는 그대로, 수정일시는 갱신. 변경이력에 이전값·새값을 남긴다.
  */
-function updateExpense_(req) {
+function updateExpense_(req, user) {
   const id = text_(req.id);
   if (!id) throw userError_('수정할 지출 ID 가 없습니다.');
   const input = validateExpense_(req.expense, readBudgets_());
+  checkTeam_(user, input['부서']);
   const baseUpdatedAt = text_(req.baseUpdatedAt);
 
   return withLock_(function () {
@@ -354,6 +441,7 @@ function updateExpense_(req) {
     const found = findExpenseRow_(rows, id);
     const before = found.x;
 
+    checkOwner_(user, before);
     if (before['상태'] === STATUS.DELETED) throw userError_('삭제된 지출은 수정할 수 없습니다: ' + id);
     if (baseUpdatedAt && baseUpdatedAt !== before['수정일시']) {
       throw userError_('다른 사람이 먼저 이 지출을 수정했습니다. 목록을 새로 불러온 뒤 다시 수정하세요.');
@@ -362,10 +450,10 @@ function updateExpense_(req) {
     if (!changed) throw userError_('바뀐 값이 없습니다.');
 
     const now = nowText_();
-    const after = Object.assign({}, before, input, { '수정일시': now });
+    const after = Object.assign({}, before, input, { '수정일시': now }); // 작성자는 그대로
 
     writeExpenseRow_(sh, found.row, after);
-    appendHistory_(now, ACTION.UPDATE, id, before, after);
+    appendHistory_(now, ACTION.UPDATE, id, before, after, user['아이디']);
     SpreadsheetApp.flush();
 
     const all = rows.map(function (r) { return r.x['ID'] === id ? after : r.x; });
@@ -383,7 +471,7 @@ function updateExpense_(req) {
  * 입력: { id, baseUpdatedAt? }  (baseUpdatedAt 의미는 수정과 같다)
  * 이미 '삭제'면 거부. 변경이력에 이전값·새값을 남긴다.
  */
-function deleteExpense_(req) {
+function deleteExpense_(req, user) {
   const id = text_(req.id);
   if (!id) throw userError_('삭제할 지출 ID 가 없습니다.');
   const baseUpdatedAt = text_(req.baseUpdatedAt);
@@ -393,6 +481,7 @@ function deleteExpense_(req) {
     const found = findExpenseRow_(readExpenseRows_(), id);
     const before = found.x;
 
+    checkOwner_(user, before);
     if (before['상태'] === STATUS.DELETED) throw userError_('이미 삭제된 지출입니다: ' + id);
     if (baseUpdatedAt && baseUpdatedAt !== before['수정일시']) {
       throw userError_('다른 사람이 먼저 이 지출을 수정했습니다. 목록을 새로 불러온 뒤 다시 시도하세요.');
@@ -402,7 +491,7 @@ function deleteExpense_(req) {
     const after = Object.assign({}, before, { '상태': STATUS.DELETED, '수정일시': now });
 
     writeExpenseRow_(sh, found.row, after);
-    appendHistory_(now, ACTION.DELETE, id, before, after);
+    appendHistory_(now, ACTION.DELETE, id, before, after, user['아이디']);
     SpreadsheetApp.flush();
 
     return { data: { id: id, expense: after } };
@@ -431,6 +520,7 @@ function getHistory_(req) {
       '대상ID': text_(r['대상ID']),
       '이전값': parseJsonCell_(r['이전값']),
       '새값': parseJsonCell_(r['새값']),
+      '작업자': text_(r['작업자']),
     };
   }).filter(function (h) {
     return h['작업'] && (!id || h['대상ID'] === id);
@@ -465,7 +555,7 @@ function findExpenseRow_(rows, id) {
  * - 일자: yyyy-MM-dd 실제 날짜
  * - 부서·항목: 예산 시트에 있는 (부서, 항목) 조합
  * - 금액: 0보다 큰 정수
- * - 내용·작성자: 필수, 길이 제한
+ * - 내용: 필수, 길이 제한 (작성자는 서버가 로그인 아이디로 채우므로 받지 않는다)
  */
 function validateExpense_(raw, budgets) {
   if (!raw || typeof raw !== 'object') throw userError_('지출 정보가 없습니다.');
@@ -486,18 +576,13 @@ function validateExpense_(raw, budgets) {
   if (amount === null) errors.push('금액은 0보다 큰 정수(원)여야 합니다.');
 
   const memo = text_(raw['내용']);
-  const writer = text_(raw['작성자']);
   if (!memo) errors.push('내용을 입력하세요.');
   if (memo.length > MAX_LEN['내용']) errors.push('내용은 ' + MAX_LEN['내용'] + '자 이하로 입력하세요.');
-  if (!writer) errors.push('작성자를 입력하세요.');
-  if (writer.length > MAX_LEN['작성자']) errors.push('작성자는 ' + MAX_LEN['작성자'] + '자 이하로 입력하세요.');
   // 시트가 수식으로 해석할 수 있는 시작 글자는 받지 않는다 (수식 주입 방지)
-  if (/^[=+\-@]/.test(memo) || /^[=+\-@]/.test(writer)) {
-    errors.push('내용·작성자는 =, +, -, @ 로 시작할 수 없습니다.');
-  }
+  if (/^[=+\-@]/.test(memo)) errors.push('내용은 =, +, -, @ 로 시작할 수 없습니다.');
 
   if (errors.length) throw userError_(errors.join('\n'));
-  return { '일자': date, '부서': dept, '항목': item, '금액': amount, '내용': memo, '작성자': writer };
+  return { '일자': date, '부서': dept, '항목': item, '금액': amount, '내용': memo };
 }
 
 /** 숫자 또는 숫자 문자열(쉼표 허용)을 양의 정수로. 아니면 null. */
@@ -556,8 +641,8 @@ function writeExpenseRow_(sh, rowIndex, x) {
   range.setValues([HEADERS.EXPENSE.map(function (h) { return x[h]; })]);
 }
 
-/** 변경이력 한 행 추가. before·after 는 객체 또는 null (JSON 문자열로 저장). */
-function appendHistory_(when, action, id, before, after) {
+/** 변경이력 한 행 추가. before·after 는 객체 또는 null (JSON 문자열로 저장). actor = 작업한 사용자 아이디. */
+function appendHistory_(when, action, id, before, after, actor) {
   const sh = getSheet_(SHEET.HISTORY);
   const range = sh.getRange(sh.getLastRow() + 1, 1, 1, HEADERS.HISTORY.length);
   range.setNumberFormat('@');
@@ -567,6 +652,7 @@ function appendHistory_(when, action, id, before, after) {
     id,
     before ? JSON.stringify(before) : '',
     after ? JSON.stringify(after) : '',
+    text_(actor),
   ]]);
 }
 
@@ -584,6 +670,408 @@ function nowText_() {
 
 function won_(n) {
   return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+// ───────────────────── 10단계: 계정 (사용자 시트) ─────────────────────
+
+/** 사용자 시트를 행 번호와 함께 읽는다: [{ row, u }] (해시·솔트 포함 — 화면으로 보내지 말 것) */
+function readUserRows_() {
+  return readObjects_(SHEET.USERS, HEADERS.USERS).map(function (r, i) {
+    const u = {};
+    HEADERS.USERS.forEach(function (h) { u[h] = text_(r[h]); });
+    return { row: i + 2, u: u };
+  }).filter(function (r) { return r.u['아이디']; });
+}
+
+function findUserRow_(rows, id) {
+  const hits = rows.filter(function (r) { return r.u['아이디'] === id; });
+  if (hits.length > 1) throw new Error('사용자 아이디가 중복되어 있습니다: ' + id);
+  return hits[0] || null;
+}
+
+/** 화면으로 보내도 되는 사용자 정보 (해시·솔트 제외) */
+function publicUser_(u) {
+  return { '아이디': u['아이디'], '이름': u['이름'], '팀': u['팀'], '역할': u['역할'], '상태': u['상태'] };
+}
+
+function writeUserRow_(sh, rowIndex, u) {
+  const range = sh.getRange(rowIndex, 1, 1, HEADERS.USERS.length);
+  range.setNumberFormat('@');
+  range.setValues([HEADERS.USERS.map(function (h) { return u[h] || ''; })]);
+}
+
+/** 비밀번호 규칙: 8~64자, 영문과 숫자 포함. 어기면 사용자용 오류. */
+function checkPasswordRule_(pw) {
+  if (typeof pw !== 'string' || pw.length < PASSWORD_RULE.MIN || pw.length > PASSWORD_RULE.MAX) {
+    throw userError_('비밀번호는 ' + PASSWORD_RULE.MIN + '~' + PASSWORD_RULE.MAX + '자여야 합니다.');
+  }
+  if (!/[A-Za-z]/.test(pw) || !/[0-9]/.test(pw)) {
+    throw userError_('비밀번호에는 영문과 숫자가 모두 들어가야 합니다.');
+  }
+}
+
+function newSalt_() {
+  return Utilities.base64Encode(Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256, Utilities.getUuid() + Utilities.getUuid(), Utilities.Charset.UTF_8));
+}
+
+/** 솔트 + SHA-256 반복 해시. 결과 "v1$<횟수>$<base64>" */
+function hashPassword_(pw, salt, iterations) {
+  const n = iterations || PASSWORD_ITERATIONS;
+  const saltBytes = Utilities.newBlob(salt).getBytes();
+  let d = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, salt + '\u0000' + pw, Utilities.Charset.UTF_8);
+  for (let i = 1; i < n; i++) {
+    d = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, d.concat(saltBytes));
+  }
+  return 'v1$' + n + '$' + Utilities.base64Encode(d);
+}
+
+/** 저장된 해시와 비교. 저장 형식의 반복 횟수를 그대로 쓴다. */
+function verifyPassword_(pw, salt, stored) {
+  const m = /^v1\$(\d+)\$(.+)$/.exec(stored || '');
+  if (!m || !salt || typeof pw !== 'string') return false;
+  return safeEqual_(hashPassword_(pw, salt, Number(m[1])), stored);
+}
+
+/** 길이가 같으면 끝까지 비교 (비교 시간으로 일치 위치가 드러나지 않게) */
+function safeEqual_(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+function budgetDepts_() {
+  return unique_(readBudgets_().map(function (b) { return b['부서']; }));
+}
+
+/**
+ * 계정 추가 (관리자 메뉴에서 호출).
+ * f: {아이디, 이름, 팀, 역할, 비밀번호}
+ */
+function addUser_(f) {
+  const id = text_(f['아이디']).toLowerCase();
+  const name = text_(f['이름']);
+  const team = text_(f['팀']);
+  const role = text_(f['역할']);
+  if (!USER_ID_PATTERN.test(id)) throw userError_('아이디는 영문 소문자·숫자·._- 로 3~20자여야 합니다.');
+  if (!name || name.length > MAX_LEN['작성자']) throw userError_('이름은 1~' + MAX_LEN['작성자'] + '자로 입력하세요.');
+  if (/^[=+\-@]/.test(name)) throw userError_('이름은 =, +, -, @ 로 시작할 수 없습니다.');
+  if (budgetDepts_().indexOf(team) < 0) throw userError_('팀은 예산 시트의 부서 중 하나여야 합니다.');
+  if (role !== ROLE.ADMIN && role !== ROLE.USER) throw userError_('역할은 관리자 또는 일반이어야 합니다.');
+  checkPasswordRule_(f['비밀번호']);
+
+  return withLock_(function () {
+    const sh = getSheet_(SHEET.USERS);
+    if (findUserRow_(readUserRows_(), id)) throw userError_('이미 있는 아이디입니다: ' + id);
+    const now = nowText_();
+    const salt = newSalt_();
+    writeUserRow_(sh, sh.getLastRow() + 1, {
+      '아이디': id, '이름': name, '팀': team, '역할': role, '상태': USER_STATUS.ACTIVE,
+      '비밀번호해시': hashPassword_(f['비밀번호'], salt), '솔트': salt,
+      '비밀번호변경일시': now, '생성일시': now,
+    });
+    SpreadsheetApp.flush();
+    return id + ' (' + name + ', ' + team + ', ' + role + ') 계정을 만들었습니다.';
+  });
+}
+
+/** 비밀번호 설정·재설정 (관리자 메뉴). 비밀번호 미설정 가상 계정에도 쓴다. */
+function setUserPassword_(id, pw) {
+  checkPasswordRule_(pw);
+  return withLock_(function () {
+    const sh = getSheet_(SHEET.USERS);
+    const found = findUserRow_(readUserRows_(), text_(id));
+    if (!found) throw userError_('없는 아이디입니다: ' + id);
+    const salt = newSalt_();
+    const u = Object.assign({}, found.u, {
+      '비밀번호해시': hashPassword_(pw, salt), '솔트': salt, '비밀번호변경일시': nowText_(),
+    });
+    writeUserRow_(sh, found.row, u);
+    SpreadsheetApp.flush();
+    return u['아이디'] + ' 의 비밀번호를 설정했습니다.';
+  });
+}
+
+/** 사용 / 중지 전환 (관리자 메뉴) */
+function setUserStatus_(id, status) {
+  if (status !== USER_STATUS.ACTIVE && status !== USER_STATUS.DISABLED) throw userError_('상태는 사용 또는 중지입니다.');
+  return withLock_(function () {
+    const sh = getSheet_(SHEET.USERS);
+    const found = findUserRow_(readUserRows_(), text_(id));
+    if (!found) throw userError_('없는 아이디입니다: ' + id);
+    writeUserRow_(sh, found.row, Object.assign({}, found.u, { '상태': status }));
+    SpreadsheetApp.flush();
+    return found.u['아이디'] + ' → ' + status;
+  });
+}
+
+// ───────────────────── 11단계: 로그인 API ─────────────────────
+// 세션은 CacheService(스크립트 캐시)에 둔다: 'sess:'+토큰 → {id, pwAt}
+// 요청마다 사용자 시트를 다시 읽어 중지·역할 변경·비밀번호 재설정이 바로 반영되게 한다.
+
+const LOGIN_RESULT = {
+  OK: '성공', FAIL: '실패', LOCKED: '잠김', DISABLED: '중지계정', LOGOUT: '로그아웃', PASSWORD: '비밀번호변경',
+};
+const LOGIN_FAIL_MESSAGE = '아이디 또는 비밀번호가 맞지 않습니다.';
+const TOKEN_PATTERN = /^[0-9a-f]{64}$/;
+
+function cache_() {
+  return CacheService.getScriptCache();
+}
+
+function newToken_() {
+  return (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '').toLowerCase();
+}
+
+/** 토큰 → 사용자(공개 정보). 토큰이 없거나, 만료되었거나, 계정이 중지·비밀번호 변경되었으면 null. */
+function getSessionUser_(token) {
+  if (typeof token !== 'string' || !TOKEN_PATTERN.test(token)) return null;
+  const raw = cache_().get('sess:' + token);
+  if (!raw) return null;
+  let sess;
+  try { sess = JSON.parse(raw); } catch (e) { return null; }
+  const found = findUserRow_(readUserRows_(), sess.id);
+  if (!found) return null;
+  const u = found.u;
+  if (u['상태'] !== USER_STATUS.ACTIVE || !u['비밀번호해시']) return null;
+  if (u['비밀번호변경일시'] !== sess.pwAt) return null; // 비밀번호가 바뀌면 이전 로그인은 끝
+  return publicUser_(u);
+}
+
+/** 로그인기록 시트에 한 줄. 아이디는 규칙에 맞을 때만 그대로 적는다(수식 주입·긴 값 방지). */
+function logLogin_(id, result) {
+  const safeId = USER_ID_PATTERN.test(id) ? id : '(형식 오류)';
+  try {
+    getSheet_(SHEET.LOGINS).appendRow([nowText_(), safeId, result]);
+  } catch (e) {
+    console.error('로그인기록 실패: ' + e.message); // 기록 실패로 로그인까지 막지는 않는다
+  }
+}
+
+/**
+ * 입력: { id, password } → { token, user }
+ * - 같은 아이디 5번 연속 실패 → 10분 잠금 (잠긴 동안은 맞는 비밀번호도 거부)
+ * - 아이디가 없든 비밀번호가 틀리든 같은 메시지
+ */
+function login_(req) {
+  const id = text_(req.id).toLowerCase();
+  const pw = typeof req.password === 'string' ? req.password : '';
+  if (!id || !pw) throw userError_('아이디와 비밀번호를 입력하세요.');
+  if (!USER_ID_PATTERN.test(id) || pw.length > PASSWORD_RULE.MAX) {
+    logLogin_(id, LOGIN_RESULT.FAIL);
+    throw userError_(LOGIN_FAIL_MESSAGE);
+  }
+
+  const cache = cache_();
+  const failKey = 'fail:' + id;
+  const fails = Number(cache.get(failKey) || 0);
+  if (fails >= LOGIN_FAIL.MAX) {
+    logLogin_(id, LOGIN_RESULT.LOCKED);
+    throw userError_('로그인 실패가 ' + LOGIN_FAIL.MAX + '번 이어져 잠시 잠겼습니다. ' +
+      Math.round(LOGIN_FAIL.LOCK_SEC / 60) + '분 뒤 다시 시도하세요.');
+  }
+
+  const found = findUserRow_(readUserRows_(), id);
+  const u = found ? found.u : null;
+  let ok;
+  if (u && u['비밀번호해시']) {
+    ok = verifyPassword_(pw, u['솔트'], u['비밀번호해시']);
+  } else {
+    hashPassword_(pw, 'no-such-user'); // 없는 아이디도 같은 시간이 걸리게
+    ok = false;
+  }
+
+  if (!ok) {
+    // 마지막 실패부터 10분 동안 잠금이 유지된다
+    cache.put(failKey, String(fails + 1), LOGIN_FAIL.LOCK_SEC);
+    logLogin_(id, LOGIN_RESULT.FAIL);
+    throw userError_(LOGIN_FAIL_MESSAGE);
+  }
+  if (u['상태'] !== USER_STATUS.ACTIVE) {
+    logLogin_(id, LOGIN_RESULT.DISABLED);
+    throw userError_('사용이 중지된 계정입니다. 관리자에게 문의하세요.');
+  }
+
+  cache.remove(failKey);
+  const token = newToken_();
+  cache.put('sess:' + token, JSON.stringify({ id: id, pwAt: u['비밀번호변경일시'] }), SESSION_TTL_SEC);
+  logLogin_(id, LOGIN_RESULT.OK);
+  return { data: { token: token, user: publicUser_(u) } };
+}
+
+function logout_(req, user) {
+  cache_().remove('sess:' + req.token);
+  logLogin_(user['아이디'], LOGIN_RESULT.LOGOUT);
+  return { data: { loggedOut: true } };
+}
+
+/** 새로고침 때 토큰이 아직 유효한지 확인 */
+function me_(req, user) {
+  return { data: { user: user } };
+}
+
+/**
+ * 입력: { oldPassword, newPassword } → 새 토큰
+ * 비밀번호가 바뀌면 다른 곳의 로그인은 끝나므로(비밀번호변경일시 비교) 이 화면에는 새 토큰을 준다.
+ */
+function changePassword_(req, user) {
+  const oldPw = typeof req.oldPassword === 'string' ? req.oldPassword : '';
+  const newPw = typeof req.newPassword === 'string' ? req.newPassword : '';
+  checkPasswordRule_(newPw);
+  if (oldPw === newPw) throw userError_('새 비밀번호가 지금 비밀번호와 같습니다.');
+
+  const pwAt = withLock_(function () {
+    const sh = getSheet_(SHEET.USERS);
+    const found = findUserRow_(readUserRows_(), user['아이디']);
+    if (!found || !verifyPassword_(oldPw, found.u['솔트'], found.u['비밀번호해시'])) {
+      throw userError_('지금 비밀번호가 맞지 않습니다.');
+    }
+    const salt = newSalt_();
+    let now = nowText_();
+    // 같은 초 안에 다시 바꾸면 이전 세션과 구분되지 않으므로 1초 기다린다
+    if (now === found.u['비밀번호변경일시']) { Utilities.sleep(1000); now = nowText_(); }
+    writeUserRow_(sh, found.row, Object.assign({}, found.u, {
+      '비밀번호해시': hashPassword_(newPw, salt), '솔트': salt, '비밀번호변경일시': now,
+    }));
+    SpreadsheetApp.flush();
+    return now;
+  });
+
+  const cache = cache_();
+  cache.remove('sess:' + req.token);
+  const token = newToken_();
+  cache.put('sess:' + token, JSON.stringify({ id: user['아이디'], pwAt: pwAt }), SESSION_TTL_SEC);
+  logLogin_(user['아이디'], LOGIN_RESULT.PASSWORD);
+  return { data: { token: token } };
+}
+
+// ───────────────────── 12단계: 권한 ─────────────────────
+
+function isAdmin_(user) {
+  return user['역할'] === ROLE.ADMIN;
+}
+
+/** 일반 사용자는 본인 팀 부서로만 등록·수정 */
+function checkTeam_(user, dept) {
+  if (!isAdmin_(user) && dept !== user['팀']) {
+    throw userError_('일반 사용자는 본인 팀(' + user['팀'] + ') 부서로만 등록·수정할 수 있습니다.');
+  }
+}
+
+/** 일반 사용자는 본인이 등록한 건만 수정·삭제 */
+function checkOwner_(user, expense) {
+  if (!isAdmin_(user) && expense['작성자'] !== user['아이디']) {
+    throw userError_('본인이 등록한 지출만 수정·삭제할 수 있습니다: ' + expense['ID']);
+  }
+}
+
+// ───────────────────── 10단계: 시트 메뉴 (관리자용) ─────────────────────
+// 스프레드시트를 열 수 있는(편집 권한) 사람만 쓸 수 있다. 웹앱으로는 부를 수 없다.
+
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('팀예산')
+    .addItem('사용자 추가', 'menuAddUser')
+    .addItem('비밀번호 설정·재설정', 'menuResetPassword')
+    .addItem('사용 중지 / 다시 사용', 'menuToggleUser')
+    .addSeparator()
+    .addItem('전체 초기화 (가상 데이터, 계정 포함)', 'menuResetAll')
+    .addToUi();
+}
+
+function menuAddUser() { showUserDialog_('add'); }
+function menuResetPassword() { showUserDialog_('password'); }
+function menuToggleUser() { showUserDialog_('status'); }
+
+function menuResetAll() {
+  const ui = SpreadsheetApp.getUi();
+  const ok = ui.alert(
+    '전체 초기화',
+    '예산·지출·변경이력·사용자·로그인기록 시트를 모두 지우고 가상 데이터로 다시 만듭니다.\n' +
+    '관리자 계정을 포함한 모든 계정이 지워집니다. 계속할까요?',
+    ui.ButtonSet.OK_CANCEL);
+  if (ok !== ui.Button.OK) return;
+  buildSheets_(SpreadsheetApp.getActiveSpreadsheet());
+  ui.alert('초기화했습니다. "팀예산 → 사용자 추가" 로 관리자 계정을 다시 만드세요.');
+}
+
+/** 대화상자에서 부르는 함수 (google.script.run). 이름 끝에 _ 가 없어야 호출 가능. */
+function dialogSubmit(mode, f) {
+  try {
+    if (mode === 'add') return { ok: true, message: addUser_(f) };
+    if (mode === 'password') return { ok: true, message: setUserPassword_(f['아이디'], f['비밀번호']) };
+    if (mode === 'status') return { ok: true, message: setUserStatus_(f['아이디'], f['상태']) };
+    return { ok: false, error: '알 수 없는 작업' };
+  } catch (err) {
+    return { ok: false, error: err.isUserError ? err.message : '오류: ' + err.message };
+  }
+}
+
+/** 대화상자용 목록 (팀·사용자). 해시는 보내지 않는다. */
+function dialogLists() {
+  return {
+    teams: budgetDepts_(),
+    users: readUserRows_().map(function (r) {
+      return Object.assign(publicUser_(r.u), { '비밀번호': r.u['비밀번호해시'] ? '설정됨' : '미설정' });
+    }),
+  };
+}
+
+function showUserDialog_(mode) {
+  const title = { add: '사용자 추가', password: '비밀번호 설정·재설정', status: '사용 중지 / 다시 사용' }[mode];
+  const html = HtmlService.createHtmlOutput(USER_DIALOG_HTML.replace('__MODE__', mode))
+    .setWidth(380).setHeight(mode === 'add' ? 470 : 330);
+  SpreadsheetApp.getUi().showModalDialog(html, title);
+}
+
+// 계정 대화상자 (비밀번호 칸은 type=password 로 가려진다). 값은 textContent·value 로만 다룬다.
+const USER_DIALOG_HTML = [
+  '<!DOCTYPE html><html><head><base target="_top"><meta charset="utf-8"><style>',
+  'body{font-family:system-ui,"Malgun Gothic",sans-serif;font-size:13px;margin:12px}',
+  'label{display:block;margin:8px 0 2px;color:#555}input,select{width:100%;box-sizing:border-box;padding:6px;font:inherit}',
+  '.row{display:none}.show{display:block}button{margin-top:14px;padding:7px 16px;font:inherit}',
+  '#msg{margin-top:10px;white-space:pre-line}.err{color:#c62828}.ok{color:#2e7d32}.hint{color:#777;font-size:12px}',
+  '</style></head><body>',
+  '<div class="row" data-for="add"><label>아이디 <span class="hint">(영문 소문자·숫자·._- 3~20자)</span></label><input id="id"></div>',
+  '<div class="row" data-for="password status"><label>사용자</label><select id="pick"></select></div>',
+  '<div class="row" data-for="add"><label>이름</label><input id="name" maxlength="30"></div>',
+  '<div class="row" data-for="add"><label>팀</label><select id="team"></select></div>',
+  '<div class="row" data-for="add"><label>역할</label><select id="role"><option>일반</option><option>관리자</option></select></div>',
+  '<div class="row" data-for="status"><label>상태</label><select id="status"><option>사용</option><option>중지</option></select></div>',
+  '<div class="row" data-for="add password"><label>비밀번호 <span class="hint">(8자 이상, 영문+숫자)</span></label><input id="pw" type="password" autocomplete="new-password"></div>',
+  '<div class="row" data-for="add password"><label>비밀번호 확인</label><input id="pw2" type="password" autocomplete="new-password"></div>',
+  '<button id="go">확인</button> <button onclick="google.script.host.close()">닫기</button><div id="msg"></div>',
+  '<script>',
+  'var MODE="__MODE__";',
+  'document.querySelectorAll(".row").forEach(function(r){if(r.dataset.for.split(" ").indexOf(MODE)>=0)r.classList.add("show");});',
+  'function opt(sel,v,t){var o=document.createElement("option");o.value=v;o.textContent=t;sel.appendChild(o);}',
+  'function msg(t,c){var m=document.getElementById("msg");m.textContent=t;m.className=c;}',
+  'google.script.run.withSuccessHandler(function(L){',
+  '  L.teams.forEach(function(t){opt(document.getElementById("team"),t,t);});',
+  '  L.users.forEach(function(u){opt(document.getElementById("pick"),u["아이디"],u["아이디"]+" · "+u["이름"]+" · "+u["역할"]+" · "+u["상태"]+" · 비번 "+u["비밀번호"]);});',
+  '}).dialogLists();',
+  'document.getElementById("go").onclick=function(){',
+  '  var g=function(i){return document.getElementById(i).value;};',
+  '  if(MODE!=="status"&&g("pw")!==g("pw2")){msg("비밀번호 확인이 다릅니다.","err");return;}',
+  '  var f={"아이디":MODE==="add"?g("id"):g("pick"),"이름":g("name"),"팀":g("team"),"역할":g("role"),"상태":g("status"),"비밀번호":g("pw")};',
+  '  this.disabled=true;var b=this;msg("처리 중…","");',
+  '  google.script.run.withSuccessHandler(function(r){b.disabled=false;',
+  '    if(r.ok){msg(r.message,"ok");document.getElementById("pw").value="";document.getElementById("pw2").value="";}else msg(r.error,"err");',
+  '  }).withFailureHandler(function(e){b.disabled=false;msg(String(e),"err");}).dialogSubmit(MODE,f);',
+  '};',
+  '</script></body></html>',
+].join('\n');
+
+/**
+ * 해시 속도 측정 (편집기에서 실행). 로그인 한 번에 걸리는 시간을 보고 PASSWORD_ITERATIONS 를 정한다.
+ * 시트에 쓰지 않는다.
+ */
+function testHashSpeed() {
+  [1000, 3000, 5000].forEach(function (n) {
+    const t = Date.now();
+    hashPassword_('Sample1234', newSalt_(), n);
+    Logger.log('반복 %s회: %s ms', n, Date.now() - t);
+  });
 }
 
 // ───────────────────── 시트 읽기 ─────────────────────
@@ -647,6 +1135,13 @@ function getSheet_(name) {
 function json_(obj) {
   return ContentService.createTextOutput(JSON.stringify(obj))
     .setMimeType(ContentService.MimeType.JSON);
+}
+
+/** 로그인 필요 오류. 화면은 code 'AUTH' 를 보고 로그인 화면으로 돌아간다. */
+function authError_(message) {
+  const err = userError_(message);
+  err.code = 'AUTH';
+  return err;
 }
 
 /** 사용자에게 그대로 보여 줄 오류 (입력 오류 등) */
@@ -721,9 +1216,9 @@ function rate_(spent, budget) {
 // 편집기에서 함수를 골라 실행하고, '실행 로그' 를 확인한다.
 
 function testGetMeta() {
-  const res = handle_({ action: 'getMeta' });
-  Logger.log('ok=%s, 부서=%s, 항목=%s, 예산행=%s',
-    res.ok, JSON.stringify(res.data.depts), JSON.stringify(res.data.items), res.data.budgets.length);
+  const res = { ok: true, data: getMeta_({}, null).data }; // 웹 요청은 토큰이 필요하므로 함수를 직접 부른다
+  Logger.log('ok=%s, 부서=%s, 항목=%s, 예산행=%s, 사용자=%s',
+    res.ok, JSON.stringify(res.data.depts), JSON.stringify(res.data.items), res.data.budgets.length, res.data.users.length);
 }
 
 function testListExpenses() {
@@ -735,7 +1230,8 @@ function testListExpenses() {
     { label: '잘못된 날짜(오류여야 정상)', req: { from: '2026-02-30' } },
   ];
   cases.forEach(function (c) {
-    const res = handle_(Object.assign({ action: 'listExpenses' }, c.req));
+    let res;
+    try { res = { ok: true, data: listExpenses_(c.req).data }; } catch (e) { res = { ok: false, error: e.message }; }
     if (!res.ok) {
       Logger.log('[%s] 오류: %s', c.label, res.error);
       return;
@@ -751,7 +1247,7 @@ function testListExpenses() {
 /** 등록 검증만 시험한다. 시트에 아무것도 쓰지 않는다. */
 function testValidation() {
   const budgets = readBudgets_();
-  const ok = { '일자': '2026-12-01', '부서': '영업팀', '항목': '출장비', '금액': 300000, '내용': '시험', '작성자': '작성자T' };
+  const ok = { '일자': '2026-12-01', '부서': '영업팀', '항목': '출장비', '금액': 300000, '내용': '시험' };
   const cases = [
     { label: '정상', x: ok },
     { label: '금액 음수', x: Object.assign({}, ok, { '금액': -1000 }) },
@@ -760,7 +1256,7 @@ function testValidation() {
     { label: '금액 문자', x: Object.assign({}, ok, { '금액': '만원' }) },
     { label: '없는 부서', x: Object.assign({}, ok, { '부서': '인사팀' }) },
     { label: '없는 날짜', x: Object.assign({}, ok, { '일자': '2026-02-30' }) },
-    { label: '빈 작성자', x: Object.assign({}, ok, { '작성자': ' ' }) },
+    { label: '빈 내용', x: Object.assign({}, ok, { '내용': ' ' }) },
     { label: '수식 시작', x: Object.assign({}, ok, { '내용': '=IMPORTXML("x","y")' }) },
   ];
   cases.forEach(function (c) {
@@ -773,14 +1269,13 @@ function testValidation() {
   });
   // 예산 초과 경고 계산 (쓰지 않고 계산만)
   const all = readExpenses_();
-  const fake = Object.assign({}, ok, { 'ID': 'TEST', '상태': STATUS.ACTIVE });
+  const fake = Object.assign({}, ok, { 'ID': 'TEST', '작성자': 'test', '상태': STATUS.ACTIVE });
   Logger.log('[초과 경고] %s', JSON.stringify(budgetWarnings_(all.concat([fake]), fake)));
 }
 
 /** 최근 변경이력 10건을 로그로 본다. 시트에 쓰지 않는다. */
 function testGetHistory() {
-  const res = handle_({ action: 'getHistory', limit: 10 });
-  if (!res.ok) { Logger.log('오류: %s', res.error); return; }
+  const res = { ok: true, data: getHistory_({ limit: 10 }).data };
   Logger.log('전체 %s건 중 최근 %s건', res.data.total, res.data.history.length);
   res.data.history.forEach(function (h) {
     Logger.log('%s %s %s', h['일시'], h['작업'], h['대상ID']);
@@ -789,10 +1284,12 @@ function testGetHistory() {
 
 /** doPost 를 웹 요청처럼 흉내 내 본다 (JSON 파싱·응답 형식 확인) */
 function testDoPost() {
-  const out = doPost({ postData: { contents: JSON.stringify({ action: 'getMeta' }) } });
-  Logger.log(out.getContent().slice(0, 300));
+  const out = doPost({ postData: { contents: JSON.stringify({ action: 'login', id: 'nobody', password: 'x' }) } });
+  Logger.log('없는 계정 로그인(거부여야 정상): ' + out.getContent());
   const bad = doPost({ postData: { contents: 'not json' } });
   Logger.log(bad.getContent());
   const unknown = doPost({ postData: { contents: JSON.stringify({ action: 'nope' }) } });
   Logger.log(unknown.getContent());
+  const noToken = doPost({ postData: { contents: JSON.stringify({ action: 'getMeta' }) } });
+  Logger.log('토큰 없음(AUTH 여야 정상): ' + noToken.getContent());
 }

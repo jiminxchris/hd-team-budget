@@ -90,21 +90,110 @@
     .change-list .old { color: var(--muted); text-decoration: line-through; }
     .section-head { display: flex; align-items: baseline; gap: 8px; }
     .count { color: var(--muted); font-size: 12px; }
+    [hidden] { display: none !important; }
+
+    /* ── 로그인·사용자 ── */
+    .head-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .user-box { margin-left: auto; display: flex; align-items: center; gap: 8px; font-size: 13px; }
+    .user-box .who { font-weight: 600; }
+    .role { display: inline-block; padding: 0 8px; border-radius: 10px; font-size: 12px; background: #eef1f4; color: var(--muted); }
+    .role.admin { background: #eef4ff; color: #1e4fbf; }
+    .login-card { max-width: 380px; margin: 40px auto; }
+    .login-card form { display: flex; flex-direction: column; gap: 12px; }
+    .login-card label, dialog label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+    .login-card .hint, dialog .hint { font-size: 12px; color: var(--muted); margin: 0; }
+    dialog { border: 1px solid var(--line); border-radius: 8px; padding: 20px; width: min(360px, 92vw); }
+    dialog::backdrop { background: rgba(0,0,0,.3); }
+    dialog form { display: flex; flex-direction: column; gap: 12px; }
+    dialog .actions { display: flex; gap: 8px; justify-content: flex-end; }
+    .lock-note { font-size: 12px; color: var(--muted); }
+
+    /* ── 탭 ── */
+    .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-bottom: 16px; }
+    .tabs button { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 8px 14px; color: var(--muted); font-weight: 600; }
+    .tabs button[aria-selected="true"] { color: var(--accent); border-bottom-color: var(--accent); }
+
+    /* ── 시각화 (색: 팀 = 범주 1~8번 고정 순서, 글자는 항상 글자색) ── */
+    .viz-root {
+      --surface-1: #ffffff; --text-primary: #191919; --text-secondary: #666666;
+      --grid: #e7e7e7; --axis: #c2c2c2; --critical: #dc3c3d; --hover: rgba(11,11,11,.04);
+    }
+    .viz-root .card { position: relative; }
+    .viz-root.loading .chart { opacity: .5; }
+    .chart { width: 100%; }
+    .chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+    .chart text { font-family: inherit; fill: var(--text-secondary); font-size: 12px; }
+    .chart text.row-label { fill: var(--text-primary); }
+    .chart text.value { fill: var(--text-primary); font-weight: 600; font-variant-numeric: tabular-nums; }
+    .chart text.value.over { fill: var(--critical); }
+    .chart text.tick { font-variant-numeric: tabular-nums; }
+    .chart .hit { fill: transparent; cursor: default; outline: none; }
+    .chart .hit:hover, .chart .hit:focus-visible { fill: var(--hover); }
+    .chart .hit:focus-visible { stroke: var(--accent); stroke-width: 1; }
+    .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12px; color: var(--text-secondary); margin: 0 0 8px; padding: 0; list-style: none; }
+    .legend li { display: flex; align-items: center; gap: 6px; }
+    .sw { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+    .legend .ref { width: 14px; height: 0; border-top: 1.5px dashed var(--text-secondary); display: inline-block; transform: rotate(90deg); }
+    .viz-table { margin-top: 12px; }
+    .viz-table summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+    .viz-table table { margin-top: 8px; }
+    .viz-tip {
+      position: fixed; z-index: 10; pointer-events: none; background: #fff; border: 1px solid rgba(11,11,11,.10);
+      border-radius: 6px; box-shadow: 0 4px 12px rgba(0,0,0,.08); padding: 8px 10px; font-size: 12px; min-width: 160px;
+    }
+    .viz-tip .t-title { font-weight: 600; margin-bottom: 4px; color: var(--text); }
+    .viz-tip .t-row { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+    .viz-tip .t-key { width: 10px; height: 2px; display: inline-block; }
+    .viz-tip .t-val { font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); margin-left: auto; padding-left: 12px; }
+    .viz-tip .t-name { color: var(--muted); }
+    .over-flag { color: var(--danger); font-weight: 600; }
   </style>
 </head>
 <body>
   <header>
     <div class="wrap">
-      <h1>팀 예산관리</h1>
+      <div class="head-row">
+        <h1>팀 예산관리</h1>
+        <div id="user-box" class="user-box" hidden>
+          <span id="user-name" class="who"></span>
+          <span id="user-team" class="count"></span>
+          <span id="user-role" class="role"></span>
+          <button type="button" id="btn-password" class="small">비밀번호 변경</button>
+          <button type="button" id="btn-logout" class="small">로그아웃</button>
+        </div>
+      </div>
       <div class="notice">
-        ⚠ <strong>가상 데이터 전용</strong>입니다. 이 페이지의 API 주소를 아는 사람은 누구나 데이터를 읽고 쓸 수 있습니다.
-        실제 예산·지출·개인정보를 입력하지 마세요.
+        ⚠ <strong>가상 데이터 전용</strong>입니다. 로그인이 있어도 시험용 도구이므로 실제 예산·지출·개인정보와
+        다른 곳에서 쓰는 비밀번호를 넣지 마세요.
       </div>
     </div>
   </header>
 
   <main class="wrap">
     <div id="msg" class="msg" role="alert"></div>
+
+    <section id="login-view" class="card login-card" hidden>
+      <h2>로그인</h2>
+      <form id="login-form" novalidate>
+        <label>아이디
+          <input type="text" id="login-id" autocomplete="username" autocapitalize="off" spellcheck="false" maxlength="20" required>
+        </label>
+        <label>비밀번호
+          <input type="password" id="login-pw" autocomplete="current-password" maxlength="64" required>
+        </label>
+        <button type="submit" id="btn-login" class="primary">로그인</button>
+        <div id="login-msg" class="msg" role="status"></div>
+        <p class="hint">계정은 관리자가 만듭니다. 5번 연속 틀리면 10분 동안 잠깁니다.</p>
+      </form>
+    </section>
+
+    <div id="app-view" hidden>
+    <nav class="tabs" role="tablist">
+      <button type="button" role="tab" id="tab-btn-manage" aria-controls="tab-manage" aria-selected="true">지출 관리</button>
+      <button type="button" role="tab" id="tab-btn-viz" aria-controls="tab-viz" aria-selected="false">시각화</button>
+    </nav>
+
+    <div id="tab-manage" role="tabpanel" aria-labelledby="tab-btn-manage">
 
     <section class="card">
       <div class="filters">
@@ -148,14 +237,11 @@
           <label class="wide">내용
             <input type="text" id="x-memo" maxlength="200" required>
           </label>
-          <label>작성자
-            <input type="text" id="x-writer" maxlength="30" required>
-          </label>
         </div>
         <div class="form-actions">
           <button type="submit" id="btn-save" class="primary" disabled>등록</button>
           <button type="button" id="btn-clear">입력 지우기</button>
-          <span class="hint">가상 데이터만 입력하세요.</span>
+          <span id="form-hint" class="hint">가상 데이터만 입력하세요. 작성자는 로그인한 계정으로 기록됩니다.</span>
         </div>
         <div id="form-msg" class="msg" role="status"></div>
       </form>
@@ -223,15 +309,95 @@
               <th>일시</th>
               <th>작업</th>
               <th>대상ID</th>
+              <th>작업자</th>
               <th>변경 내용</th>
             </tr>
           </thead>
           <tbody id="history-body">
-            <tr><td colspan="4" class="empty">불러오는 중…</td></tr>
+            <tr><td colspan="5" class="empty">불러오는 중…</td></tr>
           </tbody>
         </table>
       </div>
     </section>
+    </div><!-- /tab-manage -->
+
+    <div id="tab-viz" role="tabpanel" aria-labelledby="tab-btn-viz" class="viz-root" hidden>
+      <section class="card">
+        <div class="filters">
+          <label>시작일
+            <input type="date" id="v-from">
+          </label>
+          <label>종료일
+            <input type="date" id="v-to">
+          </label>
+          <button type="button" id="v-year">올해</button>
+          <button type="button" id="v-all">전체 기간</button>
+          <span id="v-status" class="status"></span>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2>팀별 예산 대비 집행</h2>
+          <span class="count">막대 = 집행액, 점선 = 연간예산. 숫자는 집행률</span>
+        </div>
+        <ul class="legend" id="v-team-legend"></ul>
+        <div class="chart" id="v-team-chart"></div>
+        <details class="viz-table" open>
+          <summary>표로 보기</summary>
+          <div class="table-wrap"><table id="v-team-table"></table></div>
+        </details>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2>항목별 집행 (팀별 누적)</h2>
+          <span class="count">점선 = 항목 연간예산(전 팀 합계). 숫자는 집행률</span>
+        </div>
+        <ul class="legend" id="v-item-legend"></ul>
+        <div class="chart" id="v-item-chart"></div>
+        <details class="viz-table" open>
+          <summary>표로 보기</summary>
+          <div class="table-wrap"><table id="v-item-table"></table></div>
+        </details>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <h2>사용자별 집행액</h2>
+          <span class="count">많이 쓴 순, 막대 색 = 팀. 등록한 사람(작성자) 기준</span>
+        </div>
+        <ul class="legend" id="v-user-legend"></ul>
+        <div class="chart" id="v-user-chart"></div>
+        <details class="viz-table" open>
+          <summary>표로 보기</summary>
+          <div class="table-wrap"><table id="v-user-table"></table></div>
+        </details>
+      </section>
+      <div id="viz-tip" class="viz-tip" role="tooltip" hidden></div>
+    </div><!-- /tab-viz -->
+    </div><!-- /app-view -->
+
+    <dialog id="pw-dialog">
+      <form id="pw-form" novalidate>
+        <h2>비밀번호 변경</h2>
+        <label>지금 비밀번호
+          <input type="password" id="pw-old" autocomplete="current-password" maxlength="64" required>
+        </label>
+        <label>새 비밀번호
+          <input type="password" id="pw-new" autocomplete="new-password" maxlength="64" required>
+        </label>
+        <label>새 비밀번호 확인
+          <input type="password" id="pw-new2" autocomplete="new-password" maxlength="64" required>
+        </label>
+        <p class="hint">8~64자, 영문과 숫자를 모두 넣으세요. 바꾸면 다른 곳의 로그인은 끝납니다.</p>
+        <div id="pw-msg" class="msg" role="status"></div>
+        <div class="actions">
+          <button type="button" id="pw-cancel">취소</button>
+          <button type="submit" id="pw-save" class="primary">변경</button>
+        </div>
+      </form>
+    </dialog>
   </main>
 
   <script src="config.js"></script>
